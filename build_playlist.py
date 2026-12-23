@@ -204,15 +204,32 @@ def extract_attr(extinf: str, attr: str) -> str | None:
     return m.group(1) if m else None
 
 
-def set_tvg_id(extinf: str, new_id: str) -> str:
-    """Insert or replace tvg-id="..." on an #EXTINF line without touching other attributes or channel title."""
-    if re.search(r'tvg-id="[^"]*"', extinf):
-        return re.sub(r'tvg-id="[^"]*"', f'tvg-id="{new_id}"', extinf, count=1)
-    m = re.match(r'^(\s*#EXTINF:[^\s,]+)(.*)$', extinf)
-    if not m:
-        return extinf
-    prefix, rest = m.group(1), m.group(2)
-    return f'{prefix} tvg-id="{new_id}"{rest}'
+def set_attr(extinf: str, attr: str, value: str) -> str:
+    """Insert or replace attr="value" on an #EXTINF line without touching the channel title."""
+    head, sep, tail = extinf.partition(",")
+    pattern = rf'{re.escape(attr)}="[^"]*"'
+    if re.search(pattern, head):
+        head = re.sub(pattern, f'{attr}="{value}"', head, count=1)
+    else:
+        m = re.match(r'^(\s*#EXTINF:\s*[^\s,]+)(.*)$', head)
+        if m:
+            head = f'{m.group(1)} {attr}="{value}"{m.group(2)}'
+    return f"{head}{sep}{tail}"
+
+
+def live_group_sort_key(group: str) -> tuple[int, str]:
+    order = {
+        "Converge": 0,
+        "NEWS CHANNELS": 1,
+        "SPORTS CHANNELS": 2,
+        "Roku Channels": 3,
+        "Rage Media Network Radio Stations": 5,
+    }
+    if group in order:
+        return (order[group], group)
+    if group.startswith("RakutenTV"):
+        return (4, group)
+    return (6, group)
 
 
 def resolve_channel_id(
@@ -289,7 +306,7 @@ def write_merged_epg(
     return prog_total
 
 
-def build_playlists(out_dir: Path, source_url: str) -> None:
+def build_playlists(out_dir: Path, source_url: str, start_chno: int = 100) -> None:
     id_to_feed, ids_with_programmes, norm_scheduled, norm_any, feed_roots = load_epg_catalog()
 
     print(f"\nFetching source M3U: {source_url}")
@@ -299,10 +316,12 @@ def build_playlists(out_dir: Path, source_url: str) -> None:
     used_feeds: set[str] = set()
     matched_ids: set[str] = set()
     full_body: list[str] = []
-    live_body: list[str] = []
+    # (sort_key, orig_idx, full_body_idx, top_group, extinf_line, url_line)
+    live_entries: list[tuple[tuple[int, str], int, int, str, str, str | None]] = []
 
     stats: dict[str, list[int]] = {}  # group -> [total, matched, scheduled]
     unmatched: dict[str, list[str]] = {}
+    orig_idx = 0
 
     i = 0
     while i < len(lines):
@@ -348,31 +367,50 @@ def build_playlists(out_dir: Path, source_url: str) -> None:
                     used_feeds.add(feed_name)
                     matched_ids.add(resolved_id)
                     if resolved_id != existing_id:
-                        out_line = set_tvg_id(out_line, resolved_id)
+                        out_line = set_attr(out_line, "tvg-id", resolved_id)
                 else:
                     unmatched.setdefault(key, []).append(
                         f"{chan_name} (existing={existing_id!r})"
                     )
 
+            full_idx = len(full_body)
             full_body.append(out_line)
-            if is_live_group(group):
-                live_body.append(out_line)
 
-            # Copy paired stream URL (and any intervening blank/VLCOPT lines if present)
+            url_line: str | None = None
             if i + 1 < len(lines):
                 url_line = lines[i + 1].rstrip("\r\n")
                 full_body.append(url_line)
-                if is_live_group(group):
-                    live_body.append(url_line)
-                i += 2
-                continue
 
-            i += 1
+            if is_live_group(group) and chan_name not in SKIP_CHANNEL_NAMES:
+                top_group = "RakutenTV*" if group.startswith("RakutenTV") else group
+                live_entries.append(
+                    (live_group_sort_key(group), orig_idx, full_idx, top_group, out_line, url_line)
+                )
+                orig_idx += 1
+
+            i += 2 if url_line is not None else 1
             continue
 
         # Preserve non-EXTINF lines in full playlist
         full_body.append(line)
         i += 1
+
+    # Sort live channels by group order and assign sequential tvg-chno starting at start_chno
+    live_entries.sort(key=lambda item: (item[0], item[1]))
+    live_body: list[str] = []
+    chno_ranges: dict[str, list[int]] = {}
+    chno = start_chno
+    for _sort_key, _orig_idx, full_idx, top_group, out_line, url_line in live_entries:
+        numbered_line = set_attr(out_line, "tvg-chno", str(chno))
+        full_body[full_idx] = numbered_line
+        live_body.append(numbered_line)
+        if url_line is not None:
+            live_body.append(url_line)
+        if top_group not in chno_ranges:
+            chno_ranges[top_group] = [chno, chno]
+        else:
+            chno_ranges[top_group][1] = chno
+        chno += 1
 
     active_epg_urls = [url for name, url in EPG_FEEDS if name in used_feeds]
     header = f'#EXTM3U url-tvg="{", ".join(active_epg_urls)}"'
@@ -400,6 +438,10 @@ def build_playlists(out_dir: Path, source_url: str) -> None:
     overall_spct = (total_sched / total_live * 100) if total_live else 0.0
     print(f"  TOTAL LIVE: {total_matched}/{total_live} matched ({overall_pct:.1f}%), {total_sched}/{total_live} with schedules ({overall_spct:.1f}%)")
 
+    print("\n=== Channel Numbering ===")
+    for grp, (lo, hi) in chno_ranges.items():
+        print(f"  {grp}: {lo}–{hi} ({hi - lo + 1} channels)")
+
     print("\n=== Included EPG Feeds ===")
     for u in active_epg_urls:
         print(f"  - {u}")
@@ -424,6 +466,12 @@ def parse_args() -> argparse.Namespace:
         default=os.environ.get("SOURCE_M3U_URL", ""),
         help="Source M3U URL (or set SOURCE_M3U_URL environment variable).",
     )
+    parser.add_argument(
+        "--start-chno",
+        type=int,
+        default=100,
+        help="Starting channel number for sequential tvg-chno assignment (default: 100).",
+    )
     return parser.parse_args()
 
 
@@ -435,4 +483,4 @@ if __name__ == "__main__":
             file=sys.stderr,
         )
         sys.exit(2)
-    build_playlists(Path(__file__).resolve().parent, args.source)
+    build_playlists(Path(__file__).resolve().parent, args.source, start_chno=args.start_chno)

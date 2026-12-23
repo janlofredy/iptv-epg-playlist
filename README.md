@@ -26,17 +26,17 @@ EPG-mapped M3U playlists and merged XMLTV guide for live TV and VOD.
 2. **Active-Schedule EPG Matching:** Prefers XMLTV channel IDs that have active `<programme>` schedules (falling back from empty-schedule feeds to `SG1`/`MY1`/`HK1`/`ID1`/`US2`/`UK1`).
 3. **Merged `epg.xml.gz`:** Pre-filtered XMLTV containing only the matched live channels and their programmes.
 
-## Live Channel EPG Coverage
+## Live Channel EPG Coverage & Numbering
 
-| Group | Matched | With Active Schedules | Total |
-| --- | ---: | ---: | ---: |
-| Converge | 57 (66.3%) | 49 (57.0%) | 86 |
-| NEWS CHANNELS | 17 (89.5%) | 17 (89.5%) | 19 |
-| SPORTS CHANNELS | 48 (84.2%) | 48 (84.2%) | 57 |
-| RakutenTV (UK) | 149 (90.9%) | 148 (90.2%) | 164 |
-| Roku Channels | 299 (85.9%) | 299 (85.9%) | 348 |
-| Rage Media Network Radio Stations | 0 (0.0%) | 0 (0.0%) | 7 |
-| **Total Live** | **570 (83.7%)** | **561 (82.4%)** | **681** |
+| Group | Channel Numbers | Matched | With Active Schedules | Total |
+| --- | :---: | ---: | ---: | ---: |
+| Converge | `100–185` | 57 (66.3%) | 49 (57.0%) | 86 |
+| NEWS CHANNELS | `186–204` | 17 (89.5%) | 17 (89.5%) | 19 |
+| SPORTS CHANNELS | `205–261` | 48 (84.2%) | 48 (84.2%) | 57 |
+| Roku Channels | `262–609` | 299 (85.9%) | 299 (85.9%) | 348 |
+| RakutenTV (UK) | `610–773` | 149 (90.9%) | 148 (90.2%) | 164 |
+| Rage Media Network Radio Stations | `774–780` | 0 (0.0%) | 0 (0.0%) | 7 |
+| **Total Live** | **`100–780`** | **570 (83.7%)** | **561 (82.4%)** | **681** |
 
 ## Embedded EPG Sources (`url-tvg`)
 
