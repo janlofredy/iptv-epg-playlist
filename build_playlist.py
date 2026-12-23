@@ -11,6 +11,7 @@ import sys
 import unicodedata
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections import Counter
 from pathlib import Path
 
 # Ordered by priority: PH/Asia feeds first, then JP/US/UK, then Roku & Rakuten.
@@ -46,7 +47,7 @@ ALIAS_MAP: dict[str, list[str]] = {
     "kapamilyachannel": ["Kapamilya.Channel.ph"],
     "gma7": ["GMA.ph"],
     "tv5": ["TV5.ph", "TV5.HD.ph"],
-    "cnninternational": ["CNN.HD.ph"],
+    "cnninternational": ["CNN.HD.ph", "CNN.International.(HD).sg", "CNN.International.id", "CNN.International.hk"],
     "pbo": ["PBO.ph"],
     "vivacinema": ["VIVA.Cinema.ph"],
     "tmc": ["Tagalized.Movie.Channel.ph"],
@@ -56,26 +57,26 @@ ALIAS_MAP: dict[str, list[str]] = {
     "ibc13": ["IBC.13.ph", "IBC.TV.13.ph"],
     "net25": ["Net.25.ph"],
     "rptv": ["RPTV.HD.ph"],
-    "fashiontv": ["Fashion.TV.HD.ph"],
-    "channelnewsasia": ["CNA.ph"],
-    "arirang": ["Arirang.ph"],
-    "cinemax": ["Cinemax.ph"],
+    "fashiontv": ["Fashion.TV.HD.ph", "Fashion.TV.id", "Fashion.TV.hk"],
+    "channelnewsasia": ["CNA.ph", "CNA.(HD).sg", "CNA.id", "CNA.hk"],
+    "arirang": ["Arirang.ph", "Arirang.TV.sg", "Arirang.id", "Arirang.hk"],
+    "cinemax": ["Cinemax.ph", "Cinemax.(HD).sg", "Cinemax.HD.my", "Cinemax.id", "Cinemax.hk"],
     "abcaustralia": ["ABC.Australia.ph"],
     "bilyonaryochannel": ["Bilyonaryo.News.Channel.ph", "BILYONARYO.ph"],
     "bilyonaryonewschannel": ["Bilyonaryo.News.Channel.ph", "BILYONARYO.ph"],
     "premiersports": ["Premier.Sports.HD.ph", "PREMIERSPORTS1.ph"],
     "premiersports2": ["Premier.Sports.2.ph", "PREMIERSPORTS2.ph"],
     "gtv": ["GTV.ph"],
-    "nhkworldjapan": ["NHK.World.Japan.ph"],
-    "cgtn": ["CGTN.ph"],
+    "nhkworldjapan": ["NHK.World.Japan.ph", "NHK.World.–.Japan.(HD).sg", "NHK.WORLD-JAPAN.hk", "NHK.World.Japan.id"],
+    "cgtn": ["CGTN.ph", "CGTN.sg", "CGTN.hk", "CGTN.id", "CGTN.uk"],
     "taptv": ["TAPTV.ph"],
     "tapedge": ["TAPEDGE.ph"],
     "tapsports": ["Tap.Sports.ph", "TAPSPORTS.ph"],
-    "tv5monde": ["TV5.Monde.ph"],
-    "france24": ["France.24.ph"],
+    "tv5monde": ["TV5.Monde.ph", "TV5MONDE.Asie.sg", "TV5MONDE.Asie.id", "TV5MONDE.hk"],
+    "france24": ["France.24.ph", "France.24.English.id", "France.24.English.sg", "France.24.uk"],
     "tvmaria": ["TV.Maria.ph"],
     "lotusmacao": ["Lotus.Macau.ph"],
-    "cctv4": ["CCTV.4.ph"],
+    "cctv4": ["CCTV.4.ph", "CCTV.4.sg", "CCTV.4.hk", "CCTV.4.id"],
     "solarflix": ["Solar.Flix.ph"],
     "jeepneytv": ["Jeepney.TV.ph"],
     "myxphilippines": ["MYX.ph"],
@@ -84,7 +85,7 @@ ALIAS_MAP: dict[str, list[str]] = {
     "tapmovies": ["TAP.Movies.HD.ph", "TAPMOVIES.ph"],
     "tapactionflix": ["TAPACTIONFLIX.ph"],
     "knowledgechannel": ["Knowledge.Channel.ph"],
-    "aljazeera": ["Al.Jazeera.ph", "Al.Jazeera.English.id"],
+    "aljazeera": ["Al.Jazeera.ph", "Al.Jazeera.English.id", "Al.Jazeera.English.sg", "Al.Jazeera.English.uk"],
     "ancph": ["ANC.ph"],
     "abanteradyo": ["Abante.News.TV.ph", "ABANTE.ph"],
     "bloomberg": ["Bloomberg.ph"],
@@ -132,16 +133,27 @@ def normalize_name(name: str) -> str:
     return text
 
 
-def fetch_bytes(url: str) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+def fetch_bytes(source: str) -> bytes:
+    if not source.startswith(("http://", "https://")):
+        return Path(source).read_bytes()
+    req = urllib.request.Request(source, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=30) as resp:
         return resp.read()
 
 
-def load_epg_catalog() -> tuple[dict[str, str], dict[str, tuple[str, str]]]:
-    """Return (id_to_feed, norm_name_to_id_feed) across all EPG_FEEDS in priority order."""
+def load_epg_catalog() -> tuple[
+    dict[str, str],
+    set[str],
+    dict[str, tuple[str, str]],
+    dict[str, tuple[str, str]],
+    list[tuple[str, ET.Element]],
+]:
+    """Load XMLTV feeds and return (id_to_feed, ids_with_programmes, norm_scheduled, norm_any, feed_roots)."""
     id_to_feed: dict[str, str] = {}
-    norm_index: dict[str, tuple[str, str]] = {}
+    prog_counts: Counter[str] = Counter()
+    norm_scheduled: dict[str, tuple[str, str]] = {}
+    norm_any: dict[str, tuple[str, str]] = {}
+    feed_roots: list[tuple[str, ET.Element]] = []
 
     for feed_name, url in EPG_FEEDS:
         print(f"Fetching EPG catalog: {feed_name} ({url})")
@@ -149,6 +161,15 @@ def load_epg_catalog() -> tuple[dict[str, str], dict[str, tuple[str, str]]]:
         if url.endswith(".gz"):
             raw = gzip.decompress(raw)
         root = ET.fromstring(raw)
+        feed_roots.append((feed_name, root))
+
+        feed_prog_counts: Counter[str] = Counter()
+        for prog in root.findall("programme"):
+            pcid = (prog.attrib.get("channel") or "").strip()
+            if pcid:
+                feed_prog_counts[pcid] += 1
+                prog_counts[pcid] += 1
+
         count = 0
         for chan in root.findall("channel"):
             cid = (chan.attrib.get("id") or "").strip()
@@ -157,14 +178,21 @@ def load_epg_catalog() -> tuple[dict[str, str], dict[str, tuple[str, str]]]:
             count += 1
             if cid not in id_to_feed:
                 id_to_feed[cid] = feed_name
+            has_progs = feed_prog_counts[cid] > 0
             for disp in chan.findall("display-name"):
                 if not disp.text:
                     continue
                 norm = normalize_name(disp.text)
-                if norm and norm not in norm_index:
-                    norm_index[norm] = (cid, feed_name)
-        print(f"  -> {count} channels indexed")
-    return id_to_feed, norm_index
+                if not norm:
+                    continue
+                if has_progs and norm not in norm_scheduled:
+                    norm_scheduled[norm] = (cid, feed_name)
+                if norm not in norm_any:
+                    norm_any[norm] = (cid, feed_name)
+        print(f"  -> {count} channels indexed ({sum(1 for v in feed_prog_counts.values() if v > 0)} with schedules)")
+
+    ids_with_programmes = {cid for cid, cnt in prog_counts.items() if cnt > 0}
+    return id_to_feed, ids_with_programmes, norm_scheduled, norm_any, feed_roots
 
 
 def is_live_group(group: str) -> bool:
@@ -191,42 +219,89 @@ def resolve_channel_id(
     channel_name: str,
     existing_id: str,
     id_to_feed: dict[str, str],
-    norm_index: dict[str, tuple[str, str]],
+    ids_with_programmes: set[str],
+    norm_scheduled: dict[str, tuple[str, str]],
+    norm_any: dict[str, tuple[str, str]],
 ) -> tuple[str | None, str | None]:
-    """Return (resolved_tvg_id, feed_name) or (None, None)."""
+    """Return (resolved_tvg_id, feed_name) preferring IDs with active schedules."""
+    norm = normalize_name(channel_name)
+
+    # Pass 1: prefer IDs that actually have <programme> schedule entries
+    if existing_id and existing_id in ids_with_programmes and existing_id in id_to_feed:
+        return existing_id, id_to_feed[existing_id]
+
+    if norm and norm in ALIAS_MAP:
+        for candidate in ALIAS_MAP[norm]:
+            if candidate in ids_with_programmes and candidate in id_to_feed:
+                return candidate, id_to_feed[candidate]
+            cand_norm = normalize_name(candidate)
+            if cand_norm in norm_scheduled:
+                return norm_scheduled[cand_norm]
+
+    if norm and norm in norm_scheduled:
+        return norm_scheduled[norm]
+
+    # Pass 2: fallback to any valid <channel> ID even if 0 programmes currently
     if existing_id and existing_id in id_to_feed:
         return existing_id, id_to_feed[existing_id]
 
-    norm = normalize_name(channel_name)
-    if not norm:
-        return None, None
-
-    if norm in ALIAS_MAP:
+    if norm and norm in ALIAS_MAP:
         for candidate in ALIAS_MAP[norm]:
             if candidate in id_to_feed:
                 return candidate, id_to_feed[candidate]
             cand_norm = normalize_name(candidate)
-            if cand_norm in norm_index:
-                return norm_index[cand_norm]
+            if cand_norm in norm_any:
+                return norm_any[cand_norm]
 
-    if norm in norm_index:
-        return norm_index[norm]
+    if norm and norm in norm_any:
+        return norm_any[norm]
 
     return None, None
 
 
+def write_merged_epg(
+    out_path: Path,
+    matched_ids: set[str],
+    id_to_feed: dict[str, str],
+    feed_roots: list[tuple[str, ET.Element]],
+) -> int:
+    """Write a single gzipped XMLTV file containing only matched channels and their programmes."""
+    tv = ET.Element("tv", {"generator-info-name": "iptv-epg-playlist"})
+    seen_channels: set[str] = set()
+    prog_total = 0
+
+    for feed_name, root in feed_roots:
+        for chan in root.findall("channel"):
+            cid = (chan.attrib.get("id") or "").strip()
+            if cid in matched_ids and cid not in seen_channels and id_to_feed.get(cid) == feed_name:
+                seen_channels.add(cid)
+                tv.append(chan)
+
+    for feed_name, root in feed_roots:
+        for prog in root.findall("programme"):
+            pcid = (prog.attrib.get("channel") or "").strip()
+            if pcid in matched_ids and id_to_feed.get(pcid) == feed_name:
+                tv.append(prog)
+                prog_total += 1
+
+    xml_bytes = ET.tostring(tv, encoding="utf-8", xml_declaration=True)
+    out_path.write_bytes(gzip.compress(xml_bytes, compresslevel=9))
+    return prog_total
+
+
 def build_playlists(out_dir: Path, source_url: str) -> None:
-    id_to_feed, norm_index = load_epg_catalog()
+    id_to_feed, ids_with_programmes, norm_scheduled, norm_any, feed_roots = load_epg_catalog()
 
     print(f"\nFetching source M3U: {source_url}")
     raw_m3u = fetch_bytes(source_url).decode("utf-8", errors="replace")
     lines = raw_m3u.splitlines()
 
     used_feeds: set[str] = set()
+    matched_ids: set[str] = set()
     full_body: list[str] = []
     live_body: list[str] = []
 
-    stats: dict[str, list[int]] = {}  # group -> [total, matched]
+    stats: dict[str, list[int]] = {}  # group -> [total, matched, scheduled]
     unmatched: dict[str, list[str]] = {}
 
     i = 0
@@ -255,15 +330,23 @@ def build_playlists(out_dir: Path, source_url: str) -> None:
             out_line = line
             if is_live_group(group) and chan_name not in SKIP_CHANNEL_NAMES:
                 key = "RakutenTV*" if group.startswith("RakutenTV") else group
-                s = stats.setdefault(key, [0, 0])
+                s = stats.setdefault(key, [0, 0, 0])
                 s[0] += 1
 
                 resolved_id, feed_name = resolve_channel_id(
-                    chan_name, existing_id, id_to_feed, norm_index
+                    chan_name,
+                    existing_id,
+                    id_to_feed,
+                    ids_with_programmes,
+                    norm_scheduled,
+                    norm_any,
                 )
                 if resolved_id and feed_name:
                     s[1] += 1
+                    if resolved_id in ids_with_programmes:
+                        s[2] += 1
                     used_feeds.add(feed_name)
+                    matched_ids.add(resolved_id)
                     if resolved_id != existing_id:
                         out_line = set_tvg_id(out_line, resolved_id)
                 else:
@@ -296,20 +379,26 @@ def build_playlists(out_dir: Path, source_url: str) -> None:
 
     full_path = out_dir / "playlist.m3u"
     live_path = out_dir / "live.m3u"
+    epg_path = out_dir / "epg.xml.gz"
 
     full_path.write_text(header + "\n" + "\n".join(full_body) + "\n", encoding="utf-8")
     live_path.write_text(header + "\n" + "\n".join(live_body) + "\n", encoding="utf-8")
+    prog_total = write_merged_epg(epg_path, matched_ids, id_to_feed, feed_roots)
 
     print("\n=== EPG Coverage Summary ===")
     total_live = 0
     total_matched = 0
-    for grp, (tot, matched) in sorted(stats.items()):
+    total_sched = 0
+    for grp, (tot, matched, sched) in sorted(stats.items()):
         total_live += tot
         total_matched += matched
+        total_sched += sched
         pct = (matched / tot * 100) if tot else 0.0
-        print(f"  {grp}: {matched}/{tot} ({pct:.1f}%)")
+        spct = (sched / tot * 100) if tot else 0.0
+        print(f"  {grp}: {matched}/{tot} matched ({pct:.1f}%), {sched}/{tot} with schedules ({spct:.1f}%)")
     overall_pct = (total_matched / total_live * 100) if total_live else 0.0
-    print(f"  TOTAL LIVE: {total_matched}/{total_live} ({overall_pct:.1f}%)")
+    overall_spct = (total_sched / total_live * 100) if total_live else 0.0
+    print(f"  TOTAL LIVE: {total_matched}/{total_live} matched ({overall_pct:.1f}%), {total_sched}/{total_live} with schedules ({overall_spct:.1f}%)")
 
     print("\n=== Included EPG Feeds ===")
     for u in active_epg_urls:
@@ -323,6 +412,7 @@ def build_playlists(out_dir: Path, source_url: str) -> None:
 
     print(f"\nWrote {full_path} ({full_path.stat().st_size:,} bytes)")
     print(f"Wrote {live_path} ({live_path.stat().st_size:,} bytes)")
+    print(f"Wrote {epg_path} ({epg_path.stat().st_size:,} bytes, {prog_total:,} programmes)")
 
 
 def parse_args() -> argparse.Namespace:
